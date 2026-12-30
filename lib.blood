@@ -1,0 +1,325 @@
+namespace blood_electrum
+
+@derive(Copy)
+pub enum Error {
+    InvalidHash,
+    InvalidScript,
+    InvalidResponse,
+    DuplicateField,
+    RpcError,
+    ResponseTooLarge,
+    ChainMismatch,
+    UnsupportedHash,
+}
+
+@derive(Copy)
+pub struct Balance {
+    pub confirmed: u64,
+    pub unconfirmed: i64,
+}
+
+pub struct Features {
+    pub genesis_hash: str,
+    pub hash_function: str,
+}
+
+@derive(Copy)
+pub enum Query {
+    Balance,
+    History,
+    Unspent,
+    Subscribe,
+}
+
+priv fn valid_hash(hash: str) -> bool {
+    hash.len() == 64 && std.enc.is_lower_hex(hash)
+}
+
+// Electrum uses reversed SHA256 of raw scriptPubKey bytes (not the address).
+pub fn script_hash(script: [u8]) -> str fails { Error } {
+    if script.len() > 10000 { fail .InvalidScript }
+    let hash = std.crypto.sha256(script)
+    let reverse: [u8; 32] = [0; 32]
+    for i in 0..32 {
+        reverse[i] = hash[31 - i]
+    }
+    std.enc.hex_32(reverse)
+}
+
+pub fn server_version(id: u64) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"server.version\",\"params\":[\"blood-electrum\",\"1.4\"]}\n"
+}
+
+pub fn server_features(id: u64) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"server.features\",\"params\":[]}\n"
+}
+
+pub fn script_request(id: u64, query: Query, hash: str) -> str fails { Error } {
+    if !valid_hash(hash) { fail .InvalidHash }
+    let method = match query {
+        .Balance => "blockchain.scripthash.get_balance",
+        .History => "blockchain.scripthash.get_history",
+        .Unspent => "blockchain.scripthash.listunspent",
+        .Subscribe => "blockchain.scripthash.subscribe",
+    }
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":[\"$hash\"]}\n"
+}
+
+// Caller owns transport/framing. A single complete JSON-RPC reply, at most
+// 64 KiB, is accepted. Reject duplicates, wrong IDs, error fields, and trailing data.
+priv fn result_text(body: str, expected_id: u64) -> str fails { Error, std.json.Bad, std.Malformed } {
+    if body.len() > 65536 { fail .ResponseTooLarge }
+    let object = std.json.Value.parse(body)?
+    if !object.is_object() { fail .InvalidResponse }
+    let c = std.json.Cursor.new(std.bytes.of_str(body))
+    let version = false
+    let matched = false
+    let result: Option<str> = .None
+    while c.next_field()? is .Some(f) {
+        match f.key_str()? {
+            "jsonrpc" => {
+                if version { fail .DuplicateField }
+                if f.value.as_str()? != "2.0" { fail .InvalidResponse }
+                version = true
+            },
+            "id" => {
+                if matched { fail .DuplicateField }
+                if f.value.as_u64()? != expected_id { fail .InvalidResponse }
+                matched = true
+            },
+            "result" => {
+                if result.is_some() { fail .DuplicateField }
+                result = .Some(std.text.from_utf8_slice(f.value.raw()?)?)
+            },
+            "error" => { fail .RpcError },
+            _ => {},
+        }
+    }
+    if !version || !matched { fail .InvalidResponse }
+    let .Some(text) = move result else { fail .InvalidResponse }
+    move text
+}
+
+pub fn decode_balance(body: str, expected_id: u64) -> Balance fails { Error, std.json.Bad, std.Malformed } {
+    let raw = result_text(body, expected_id)?
+    let c = std.json.Cursor.new(std.bytes.of_str(raw))
+    let confirmed: Option<u64> = .None
+    let unconfirmed: Option<i64> = .None
+    while c.next_field()? is .Some(f) {
+        match f.key_str()? {
+            "confirmed" => {
+                if confirmed.is_some() { fail .DuplicateField }
+                confirmed = .Some(f.value.as_u64()?)
+            },
+            "unconfirmed" => {
+                if unconfirmed.is_some() { fail .DuplicateField }
+                unconfirmed = .Some(f.value.as_i64()?)
+            },
+            _ => {},
+        }
+    }
+    let .Some(confirmed_value) = confirmed else { fail .InvalidResponse }
+    let .Some(unconfirmed_value) = unconfirmed else { fail .InvalidResponse }
+    Balance { confirmed: confirmed_value, unconfirmed: unconfirmed_value }
+}
+
+pub fn decode_features(body: str, expected_id: u64) -> Features fails { Error, std.json.Bad, std.Malformed } {
+    let raw = result_text(body, expected_id)?
+    let c = std.json.Cursor.new(std.bytes.of_str(raw))
+    let genesis: Option<str> = .None
+    let algorithm: Option<str> = .None
+    while c.next_field()? is .Some(f) {
+        match f.key_str()? {
+            "genesis_hash" => {
+                if genesis.is_some() { fail .DuplicateField }
+                genesis = .Some(f.value.as_str()?)
+            },
+            "hash_function" => {
+                if algorithm.is_some() { fail .DuplicateField }
+                algorithm = .Some(f.value.as_str()?)
+            },
+            _ => {},
+        }
+    }
+    let .Some(hash) = move genesis else { fail .InvalidResponse }
+    if !valid_hash(hash) { fail .InvalidHash }
+    // Require explicit advertised algorithm rather than infer from a different protocol.
+    let .Some(alg) = move algorithm else { fail .UnsupportedHash }
+    if alg != "sha256" { fail .UnsupportedHash }
+    Features { genesis_hash: move hash, hash_function: move alg }
+}
+
+// Check a trusted, separately selected expected genesis. This is metadata
+// matching, not server authentication, consensus or fork identity proof.
+pub fn require_genesis(features: Features, expected: str) fails { Error } {
+    if !valid_hash(expected) || !valid_hash(features.genesis_hash) { fail .InvalidHash }
+    if features.hash_function != "sha256" { fail .UnsupportedHash }
+    if features.genesis_hash != expected { fail .ChainMismatch }
+}
+
+priv const HASH: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+priv const MAZA: str = "00000c7c73d8ce604178dae13f0fc6ec0be3275614366d44b1b4b5c6e238c60c"
+
+test "script hash reversed SHA256" {
+    assert script_hash([])? == "55b852781b9995a44c939b64e441ae2724b96f99c8f4fb9a141cfc9842c4b0e3"
+    let s = std.enc.hex_decode_vec("76a914000000000000000000000000000000000000000088ac")?
+    assert script_hash(s)? == "acb87996319dca2c2e2afd6c0f7514b18e72e204069718976e1abdc8fcf5de75"
+}
+test "requests use correct method and newline" {
+    let s = script_request(7, .Balance, HASH)?
+    assert s.ends_with("\n")
+    let c = std.json.Cursor.new(std.bytes.of_str(s))
+    assert c.field("method")?.as_str()? == "blockchain.scripthash.get_balance"
+    assert c.field("params")?.index(0)?.as_str()? == HASH
+    assert c.field("id")?.as_u64()? == 7
+    assert script_request(2, .History, HASH)?.contains("get_history")
+    assert script_request(3, .Unspent, HASH)?.contains("listunspent")
+    assert script_request(4, .Subscribe, HASH)?.contains("subscribe")
+    assert (try script_request(1, .Balance, "00")).is_err()
+    assert server_version(1).contains("1.4")
+    assert server_features(2).contains("server.features")
+}
+test "balance retains negative unconfirmed delta" {
+    let b = decode_balance("{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"confirmed\":100,\"unconfirmed\":-42}}", 7)?
+    assert b.confirmed == 100
+    assert b.unconfirmed == -42
+}
+test "invalid balance and envelope rejected" {
+    for s in [
+        "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"confirmed\":-1,\"unconfirmed\":0}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"confirmed\":1,\"confirmed\":2,\"unconfirmed\":0}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"confirmed\":1.0,\"unconfirmed\":0}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":8,\"result\":{\"confirmed\":1,\"unconfirmed\":0}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":7,\"error\":{},\"result\":{\"confirmed\":1,\"unconfirmed\":0}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"confirmed\":1}}"
+    ] {
+        let r: Option<Balance> = try decode_balance(s, 7)
+        assert r.is_none()
+    }
+}
+test "Maza candidate genesis and hash algorithm" {
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"genesis_hash\":\"$MAZA\",\"hash_function\":\"sha256\"}}"
+    let f = decode_features(body, 1)?
+    require_genesis(f, MAZA)?
+    assert (try require_genesis(f, HASH)).is_err()
+}
+test "features fail closed" {
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"genesis_hash\":\"$MAZA\",\"hash_function\":\"other\"}}"
+    let r: Option<Features> = try decode_features(body, 1)
+    assert r.is_none()
+    let body2 = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"genesis_hash\":\"$MAZA\"}}"
+    let r2: Option<Features> = try decode_features(body2, 1)
+    assert r2.is_none()
+}
+
+pub struct HistoryEntry {
+    pub tx_hash: str,
+    pub height: i64,
+}
+
+pub struct Unspent {
+    pub tx_hash: str,
+    pub tx_pos: u64,
+    pub height: u64,
+    pub value: u64,
+}
+
+pub fn decode_history(body: str, expected_id: u64) -> Vec<HistoryEntry> fails { Error, std.json.Bad, std.Malformed } {
+    let raw = result_text(body, expected_id)?
+    let c = std.json.Cursor.new(std.bytes.of_str(raw))
+    let rows: Vec<HistoryEntry> = []
+    while c.next_elem()? is .Some(row) {
+        let item = row
+        let hash: Option<str> = .None
+        let height: Option<i64> = .None
+        while item.next_field()? is .Some(f) {
+            match f.key_str()? {
+                "tx_hash" => {
+                    if hash.is_some() { fail .DuplicateField }
+                    hash = .Some(f.value.as_str()?)
+                },
+                "height" => {
+                    if height.is_some() { fail .DuplicateField }
+                    height = .Some(f.value.as_i64()?)
+                },
+                _ => {},
+            }
+        }
+        let .Some(tx) = move hash else { fail .InvalidResponse }
+        let .Some(h) = height else { fail .InvalidResponse }
+        if !valid_hash(tx) || h < -1 { fail .InvalidResponse }
+        for prior in rows {
+            if prior.tx_hash == tx { fail .DuplicateField }
+        }
+        rows.push(HistoryEntry { tx_hash: move tx, height: h })
+    }
+    rows
+}
+
+pub fn decode_unspent(body: str, expected_id: u64) -> Vec<Unspent> fails { Error, std.json.Bad, std.Malformed } {
+    let raw = result_text(body, expected_id)?
+    let c = std.json.Cursor.new(std.bytes.of_str(raw))
+    let rows: Vec<Unspent> = []
+    while c.next_elem()? is .Some(row) {
+        let item = row
+        let hash: Option<str> = .None
+        let pos: Option<u64> = .None
+        let height: Option<u64> = .None
+        let value: Option<u64> = .None
+        while item.next_field()? is .Some(f) {
+            match f.key_str()? {
+                "tx_hash" => {
+                    if hash.is_some() { fail .DuplicateField }
+                    hash = .Some(f.value.as_str()?)
+                },
+                "tx_pos" => {
+                    if pos.is_some() { fail .DuplicateField }
+                    pos = .Some(f.value.as_u64()?)
+                },
+                "height" => {
+                    if height.is_some() { fail .DuplicateField }
+                    height = .Some(f.value.as_u64()?)
+                },
+                "value" => {
+                    if value.is_some() { fail .DuplicateField }
+                    value = .Some(f.value.as_u64()?)
+                },
+                _ => {},
+            }
+        }
+        let .Some(tx) = move hash else { fail .InvalidResponse }
+        let .Some(p) = pos else { fail .InvalidResponse }
+        let .Some(h) = height else { fail .InvalidResponse }
+        let .Some(v) = value else { fail .InvalidResponse }
+        if !valid_hash(tx) || p > 4294967295 { fail .InvalidResponse }
+        for prior in rows {
+            if prior.tx_hash == tx && prior.tx_pos == p { fail .DuplicateField }
+        }
+        rows.push(Unspent { tx_hash: move tx, tx_pos: p, height: h, value: v })
+    }
+    rows
+}
+
+test "confirmed and unconfirmed history decoding" {
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":[{\"tx_hash\":\"$HASH\",\"height\":-1}]}"
+    let h = decode_history(body, 5)?
+    assert h.len() == 1
+    assert h[0].height == -1
+    assert h[0].tx_hash == HASH
+}
+test "UTXO integer parsing and duplicate outpoint rejection" {
+    let item = "{\"tx_hash\":\"$HASH\",\"tx_pos\":2,\"height\":34,\"value\":9007199254740993}"
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":[$item]}"
+    let u = decode_unspent(body, 5)?
+    assert u[0].value == 9007199254740993
+    assert u[0].tx_pos == 2
+    let duplicate = "{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":[$item,$item]}"
+    let r: Option<Vec<Unspent>> = try decode_unspent(duplicate, 5)
+    assert r.is_none()
+}
+test "nonarray list results are rejected" {
+    let r: Option<Vec<Unspent>> = try decode_unspent("{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{}}", 5)
+    assert r.is_none()
+    let r2: Option<Vec<HistoryEntry>> = try decode_history("{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":null}", 5)
+    assert r2.is_none()
+}

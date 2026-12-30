@@ -1,0 +1,4 @@
+Package {
+    name: "blood_electrum"
+    version: "0.1.0"
+}
