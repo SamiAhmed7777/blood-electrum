@@ -7,6 +7,8 @@ Native Blood 0.0.27, pre-alpha read-only Electrum protocol codec. Reuses Blood's
 - Reversed SHA256 scriptPubKey hashes, using bytes (not addresses).
 - Newline-framed JSON-RPC 2.0 requests for server.version, server.features, script balances, history, UTXOs and subscriptions.
 - Strict response IDs, duplicate security-field detection, integer balance decoding including negative unconfirmed deltas, history, output list and genesis metadata.
+- Decode initial subscription status and strict JSON-RPC 2.0 notifications (Electrum 1.4), including null status.
+- Verify the ordered history digest against a subscription status, detecting changes in heights and rejecting duplicate transaction IDs. This is a consistency check, not proof of chain inclusion.
 - Check the advertised genesis and SHA256 algorithm against an independently selected candidate, e.g. MAZA. Matching does not establish authenticity or distinguish chains sharing a genesis.
 
 ## Use and test
@@ -23,7 +25,7 @@ The executable tests in lib.blood demonstrate the API. Supply a trusted scriptPu
 
 ## Limits
 
-No socket connection, subscription notification processing, version-response negotiation, header/merkle proof verification, broadcasting, wallet keys, or Electrum server implementation yet. A complete response is limited to 64 KiB. Native executable tests require Clang 16+; the actual tests here are Blood VM tests. No real node, blockchain download, or funds used. Upstream Blood cryptography/TLS is pre-alpha and unaudited; no production use.
+No socket connection, subscription lifecycle/reconnect management, version-response negotiation, header/merkle proof verification, broadcasting, wallet keys, or Electrum server implementation yet. A complete response is limited to 64 KiB; history status calculation accepts at most 1024 rows and preserves server order. Notifications must identify an independently subscribed script in the caller's session. Source: [ElectrumX status/protocol documentation](https://electrumx.readthedocs.io/en/latest/protocol-basics.html). Native executable tests require Clang 16+; the actual tests here are Blood VM tests. No real node, blockchain download, or funds used. Upstream Blood cryptography/TLS is pre-alpha and unaudited; no production use.
 
 ## Specifications and ecosystem
 

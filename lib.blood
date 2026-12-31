@@ -323,3 +323,113 @@ test "nonarray list results are rejected" {
     let r2: Option<Vec<HistoryEntry>> = try decode_history("{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":null}", 5)
     assert r2.is_none()
 }
+
+
+// Electrum 1.4 status is either null (empty history) or a SHA256 digest.
+// It is only a change signal, never proof of chain inclusion.
+@derive(Eq)
+pub enum Status { Empty, Digest(str) }
+pub struct Notification { pub script_hash: str, pub status: Status }
+
+priv fn decode_status(raw: str) -> Status fails { Error, std.json.Bad } {
+    let value = std.json.Value.parse(raw)?
+    if value.is_null() { return .Empty }
+    let c = std.json.Cursor.new(std.bytes.of_str(raw))
+    let hash = c.as_str()?
+    if !valid_hash(hash) { fail .InvalidHash }
+    .Digest(move hash)
+}
+pub fn decode_subscription(body: str, expected_id: u64) -> Status fails { Error, std.json.Bad, std.Malformed } {
+    decode_status(result_text(body, expected_id)?)?
+}
+pub fn decode_notification(body: str) -> Notification fails { Error, std.json.Bad, std.Malformed } {
+    if body.len() > 65536 { fail .ResponseTooLarge }
+    let object = std.json.Value.parse(body)?
+    if !object.is_object() { fail .InvalidResponse }
+    let c = std.json.Cursor.new(std.bytes.of_str(body))
+    let version = false
+    let method = false
+    let params: Option<str> = .None
+    while c.next_field()? is .Some(f) {
+        match f.key_str()? {
+            "jsonrpc" => {
+                if version { fail .DuplicateField }
+                if f.value.as_str()? != "2.0" { fail .InvalidResponse }
+                version = true
+            },
+            "method" => {
+                if method { fail .DuplicateField }
+                if f.value.as_str()? != "blockchain.scripthash.subscribe" { fail .InvalidResponse }
+                method = true
+            },
+            "params" => {
+                if params.is_some() { fail .DuplicateField }
+                params = .Some(std.text.from_utf8_slice(f.value.raw()?)?)
+            },
+            "id" => { fail .InvalidResponse },
+            "result" => { fail .InvalidResponse },
+            "error" => { fail .RpcError },
+            _ => {},
+        }
+    }
+    if !version || !method { fail .InvalidResponse }
+    let .Some(p) = move params else { fail .InvalidResponse }
+    let a = std.json.Cursor.new(std.bytes.of_str(p))
+    let first = a.next_elem()? ?? fail .InvalidResponse
+    let hash = first.as_str()?
+    if !valid_hash(hash) { fail .InvalidHash }
+    let second = a.next_elem()? ?? fail .InvalidResponse
+    let status = decode_status(std.text.from_utf8_slice(second.raw()?)?)?
+    if a.next_elem()?.is_some() { fail .InvalidResponse }
+    Notification { script_hash: move hash, status: move status }
+}
+
+// Verify the exact ordered history against a notification. No sorting:
+// server order is part of the Electrum 1.4 status calculation.
+pub fn history_status(rows: [HistoryEntry]) -> Status fails { Error } {
+    if rows.len() == 0 { return .Empty }
+    if rows.len() > 1024 { fail .ResponseTooLarge }
+    let data = ""
+    for i in 0..rows.len() {
+        let row = rows[i]
+        if !valid_hash(row.tx_hash) || row.height < -1 { fail .InvalidResponse }
+        for j in 0..i { if rows[j].tx_hash == row.tx_hash { fail .DuplicateField } }
+        let h = row.height
+        let tx = row.tx_hash
+        data.push("${tx}:${h}:")
+    }
+    .Digest(std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(data))))
+}
+pub fn require_status(rows: [HistoryEntry], expected: Status) fails { Error } {
+    if history_status(rows)? != expected { fail .InvalidResponse }
+}
+
+test "initial subscribe distinguishes empty history from digest" {
+    assert decode_subscription("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":null}",3)? == .Empty
+    assert decode_subscription("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":\"$HASH\"}",3)? == .Digest(HASH.clone())
+    let wrong: Option<Status> = try decode_subscription("{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":null}",3)
+    assert wrong.is_none()
+    let invalid: Option<Status> = try decode_subscription("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":\"x\"}",3)
+    assert invalid.is_none()
+}
+test "notification validates envelope method and exact parameter count" {
+    let body = "{\"jsonrpc\":\"2.0\",\"method\":\"blockchain.scripthash.subscribe\",\"params\":[\"$HASH\",null]}"
+    let n = decode_notification(body)?
+    assert n.script_hash == HASH && n.status == .Empty
+    for bad in [
+        "{\"jsonrpc\":\"2.0\",\"method\":\"blockchain.scripthash.subscribe\",\"params\":[\"$HASH\",null,0]}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"blockchain.scripthash.subscribe\",\"params\":[\"$HASH\"]}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"blockchain.scripthash.subscribe\",\"params\":[\"$HASH\",null],\"id\":null}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"other\",\"params\":[\"$HASH\",null]}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"blockchain.scripthash.subscribe\",\"params\":[\"$HASH\",null],\"params\":[\"$HASH\",null]}"
+    ] { let r: Option<Notification> = try decode_notification(bad); assert r.is_none() }
+}
+test "history status matches independent fixture and notices changed heights" {
+    let rows = [HistoryEntry { tx_hash: HASH.clone(), height: 7 }, HistoryEntry { tx_hash: MAZA.clone(), height: -1 }]
+    let expected = Status.Digest("328f95973109f14f5dbca1d6cefc8cb49a907e3800c8de05d5227bd98f2fb43e")
+    require_status(rows, expected)?
+    let updated = [HistoryEntry { tx_hash: HASH.clone(), height: 7 }, HistoryEntry { tx_hash: MAZA.clone(), height: 8 }]
+    assert (try require_status(updated, expected)).is_err()
+    assert history_status([])? == .Empty
+    assert (try history_status([HistoryEntry { tx_hash: HASH.clone(), height: 7 }, HistoryEntry { tx_hash: HASH.clone(), height: 7 }])).is_err()
+}

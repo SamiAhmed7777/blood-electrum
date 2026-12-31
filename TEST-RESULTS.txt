@@ -1,4 +1,6 @@
-blood 0.0.27 (#b574eb11, store vintage #b6a0044a)
-ok: check
-ok: 0 lint findings
-ok listed=0 picked=9 executed=9 passed=9 failed=0 skipped=0 refused=0
+blood 0.0.27 (#b574eb11)
+check: ok
+lint: 0 findings
+VM: 12 passed, 0 failed, 0 refused (9 existing, 3 new).
+Native acceptance unavailable: Clang 16+ not installed. No network or funds used.
+History fixture independently calculated with Python hashlib SHA256.
